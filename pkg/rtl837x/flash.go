@@ -136,6 +136,7 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 	cmdR := cpu.RawSFR(SFR_FLASH_CMD_R)
 	cmdW := cpu.RawSFR(SFR_FLASH_CMD)
 	addr := fc.flashAddr(cpu)
+	wel := (fc.StatusReg & 0x02) != 0 // Program, erase and status writes are ignored without Write Enable
 
 	// In RTL837x flash controller:
 	// - TCONF == 0x11: Read Status Register via CMD_R (0x05)
@@ -152,9 +153,14 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		fc.StatusReg |= 0x02 // Set WEL bit
 
 	case tconf == 0x19 && cmdW == SPICmdWriteStatus:
-		fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
+		if wel {
+			fc.StatusReg = cpu.RawSFR(SFR_FLASH_DATA0) &^ 0x03
+		}
 
 	case tconf == 0x08:
+		if !wel {
+			break
+		}
 		switch cmdW {
 		case SPICmdSectorErase:
 			sectorBase := int(addr & 0xFFF000)
@@ -173,6 +179,9 @@ func (fc *FlashController) execCommand(cpu *mcs51.CPU) {
 		fc.StatusReg &^= 0x03
 
 	case (tconf >= 0x09 && tconf <= 0x0C) || (tconf >= 0x48 && tconf <= 0x4C):
+		if !wel {
+			break
+		}
 		count := int(tconf & 0x07)
 		if count == 0 {
 			count = 4
