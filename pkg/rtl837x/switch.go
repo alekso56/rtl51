@@ -203,6 +203,7 @@ func (s *Switch) Ingress(port uint8, raw []byte) []Egress {
 	if !ok || port == CPUPort || s.activePorts()>>port&1 == 0 {
 		return nil
 	}
+	s.asic.CountRX(port, raw)
 	if s.rldpReceive(port, &f) {
 		return nil
 	}
@@ -242,6 +243,7 @@ func (s *Switch) CPUTX(raw []byte, tag CPUTag, hasTag bool) []Egress {
 	if !ok {
 		return nil
 	}
+	s.asic.CountRX(CPUPort, raw)
 	keep := hasTag && tag.Flags&cpuTagKeep != 0
 	if hasTag && !tag.Allow {
 		vid, _ := s.frameVID(CPUPort, &f)
