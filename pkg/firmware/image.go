@@ -389,6 +389,15 @@ func ExpandUpdateToFull(update []byte) ([]byte, ImageInfo, error) {
 	if info.Kind != ImageKindUpdate {
 		return nil, info, errors.New("image is not a standalone update image")
 	}
+	// Block 3 lands at 0x01D000 and must end before the config region; a larger update would overwrite it
+	// or run past the 2 MB image.
+	if len(update) < UpdatePayloadBlock3Offset+HeaderLength {
+		return nil, info, fmt.Errorf("update image too small (%d bytes) for its payload blocks", len(update))
+	}
+	if b3Len := len(update) - UpdatePayloadBlock3Offset; FullPayloadBlock3Offset+b3Len > ConfigMACOffset {
+		return nil, info, fmt.Errorf("update payload block 3 (0x%x bytes) does not fit below the config region at 0x%x",
+			b3Len, ConfigMACOffset)
+	}
 
 	full := bytes.Repeat([]byte{0xFF}, 0x200000)
 	binary.LittleEndian.PutUint16(full[0:2], 0x4000)

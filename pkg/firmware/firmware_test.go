@@ -218,3 +218,41 @@ func TestPatchMAC(t *testing.T) {
 		}
 	}
 }
+
+// syntheticUpdate builds a size-byte standalone update image with a valid runtime header and no code.
+func syntheticUpdate(size int) []byte {
+	data := bytes.Repeat([]byte{0xFF}, size)
+	hdr := RuntimeHeader{Magic: HeaderMagic, Length: uint32(size - HeaderLength), Reserved: HeaderReserved}.Encode()
+	copy(data, hdr[:])
+	if size >= UpdatePayloadBlock3Offset+HeaderLength {
+		copy(data[UpdatePayloadBlock3Offset:], hdr[:])
+	}
+	return data
+}
+
+func TestExpandUpdateToFullRejectsOversizedImages(t *testing.T) {
+	// The largest update whose block 3 still ends at the config region.
+	fits := UpdatePayloadBlock3Offset + (ConfigMACOffset - FullPayloadBlock3Offset)
+
+	full, _, err := ExpandUpdateToFull(syntheticUpdate(fits))
+	if err != nil {
+		t.Fatalf("update filling the image up to the config region: %v", err)
+	}
+	if len(full) != 0x200000 || !bytes.Equal(full[ConfigMACOffset:ConfigMACOffset+6], []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}) {
+		t.Fatalf("expanded image: %d bytes, MAC % X", len(full), full[ConfigMACOffset:ConfigMACOffset+6])
+	}
+
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"one byte into the config region", fits + 1},
+		{"past the end of the 2 MB image", 0x210000},
+		{"shorter than its payload blocks", UpdatePayloadBlock2Offset},
+	} {
+		full, _, err := ExpandUpdateToFull(syntheticUpdate(tc.size))
+		if err == nil || full != nil {
+			t.Errorf("%s (%d bytes): err = %v, image = %d bytes; want an error and no image", tc.name, tc.size, err, len(full))
+		}
+	}
+}
