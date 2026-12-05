@@ -154,3 +154,146 @@ func TestFindL2DistinguishesL3MCFromUnicastByKind(t *testing.T) {
 		t.Fatalf("findL2(L3MC key) = %d, want 2", got)
 	}
 }
+
+// i2cRead reads PSE-style register reg from 7-bit slave dev (I2C_MST1_CTRL1 DEV_ADDR bits 9:3) and
+// returns the data byte and the I2C_FAIL bit.
+func i2cRead(a *ASIC, dev, reg uint32) (data uint32, failed bool) {
+	a.Regs[RegI2CRegAddr] = reg
+	a.WriteReg(RegI2CCtrl, dev<<3|1)
+	return a.Regs[RegI2CData], a.Regs[RegI2CCtrl]&0x02 != 0
+}
+
+func TestI2CAnswersOnlyAtPSEAddress(t *testing.T) {
+	a := NewASIC(0)
+	if got, failed := i2cRead(a, 0x0D, 0x0C); failed || got != 0x91 {
+		t.Fatalf("PSE device ID at 0x0D = 0x%02X (failed=%v), want 0x91", got, failed)
+	}
+	// SWTG124AS and ZX310S firmware poll their SFP cages at 0x50, register 0x0C.
+	if got, failed := i2cRead(a, 0x50, 0x0C); !failed || got != 0xFF {
+		t.Fatalf("read at 0x50 = 0x%02X (failed=%v), want 0xFF with I2C_FAIL", got, failed)
+	}
+	if a.Regs[RegI2CCtrl]&1 != 0 {
+		t.Fatal("I2C_TRIG did not self-clear on a failed transfer")
+	}
+	a.Regs[RegI2CRegAddr], a.Regs[RegI2CData] = 0x14, 0x00
+	a.WriteReg(RegI2CCtrl, 0x50<<3|0x04|1)
+	if a.PSERegs[0x14] != 0x0F {
+		t.Fatalf("write to slave 0x50 reached the PSE: PSERegs[0x14] = 0x%02X", a.PSERegs[0x14])
+	}
+	if _, failed := i2cRead(a, 0x0D, 0x0C); failed {
+		t.Fatal("I2C_FAIL not cleared by the next good transfer")
+	}
+}
+
+// i2cReadBus is i2cRead on the bus selected by SDA line sda (I2C_MST1_CTRL1 bits 12:10).
+func i2cReadBus(a *ASIC, dev, sda, reg uint32) (data uint32, failed bool) {
+	a.Regs[RegI2CRegAddr] = reg
+	// Firmware writes back the control register as it last read it, stale I2C_FAIL included.
+	a.WriteReg(RegI2CCtrl, a.Regs[RegI2CCtrl]&0x02|sda<<10|dev<<3|1)
+	return a.Regs[RegI2CData], a.Regs[RegI2CCtrl]&0x02 != 0
+}
+
+func TestSFPModuleAnswersWhileItsPortIsAttached(t *testing.T) {
+	a := NewASIC(0)
+	const port8Bus, port3Bus = 4, 3 // SDA4 serves SerDes 1 (chip port 8), SDA3 SerDes 0 (chip port 3)
+
+	if _, failed := i2cReadBus(a, 0x50, port8Bus, 0); !failed {
+		t.Fatal("empty cage answered at 0x50")
+	}
+	a.SetPortAttached(8, true)
+	for _, tc := range []struct {
+		name     string
+		dev, reg uint32
+		want     uint32
+	}{
+		{"identifier (SFP/SFP+)", 0x50, 0, 0x03},
+		{"connector (LC)", 0x50, 2, 0x07},
+		{"10GBASE-SR", 0x50, 3, 0x10},
+		{"nominal bit rate", 0x50, 12, 0x67},
+		{"diagnostic monitoring type", 0x50, 92, 0x68},
+		{"temperature MSB (35 C)", 0x51, 96, 35},
+	} {
+		if got, failed := i2cReadBus(a, tc.dev, port8Bus, tc.reg); failed || got != tc.want {
+			t.Errorf("%s: 0x%02X[%d] = 0x%02X (failed=%v), want 0x%02X", tc.name, tc.dev, tc.reg, got, failed, tc.want)
+		}
+	}
+	// On RTL8373 chip port 3 is a copper PHY, so its bus has no cage; other slaves stay silent.
+	a.SetPortAttached(3, true)
+	if _, failed := i2cReadBus(a, 0x50, port3Bus, 0); !failed {
+		t.Error("copper port 3 answered as an SFP cage")
+	}
+	if _, failed := i2cReadBus(a, 0x52, port8Bus, 0); !failed {
+		t.Error("slave 0x52 answered in the SFP cage")
+	}
+	if got, failed := i2cReadBus(a, 0x50, port8Bus, 0); failed || got != 0x03 {
+		t.Errorf("read after a failed transfer = 0x%02X (failed=%v), want 0x03 with I2C_FAIL cleared", got, failed)
+	}
+	a.SetPortAttached(8, false)
+	if got, failed := i2cReadBus(a, 0x50, port8Bus, 0); !failed || got != 0xFF {
+		t.Errorf("read after detach = 0x%02X (failed=%v), want 0xFF with I2C_FAIL", got, failed)
+	}
+}
+
+func TestSFPPageChecksums(t *testing.T) {
+	sum := func(b []byte) (s byte) {
+		for _, v := range b {
+			s += v
+		}
+		return s
+	}
+	if sfpID[63] != sum(sfpID[:63]) || sfpID[95] != sum(sfpID[64:95]) {
+		t.Errorf("A0h checksums: CC_BASE = 0x%02X (want 0x%02X), CC_EXT = 0x%02X (want 0x%02X)",
+			sfpID[63], sum(sfpID[:63]), sfpID[95], sum(sfpID[64:95]))
+	}
+	if sfpDiag[95] != sum(sfpDiag[:95]) {
+		t.Errorf("A2h checksum = 0x%02X, want 0x%02X", sfpDiag[95], sum(sfpDiag[:95]))
+	}
+}
+
+func TestASICPowerOnDefaultsAndRNG(t *testing.T) {
+	a := NewASIC(chip8372)
+	// RTL8372 valid ports are 3..9 (ChipPortMask = 0x3F8); ports 0..2 must remain uninitialized.
+	if a.Regs[RegMSTPState] != 0x000FFFC0 {
+		t.Fatalf("RegMSTPState = 0x%08X, want 0x000FFFC0", a.Regs[RegMSTPState])
+	}
+	if a.Regs[RegL2PortLimitAct] != 1 {
+		t.Fatalf("RegL2PortLimitAct = %d, want 1", a.Regs[RegL2PortLimitAct])
+	}
+	if a.Regs[RegL2BCFloodMsk] != 0x3F8 {
+		t.Fatalf("RegL2BCFloodMsk = 0x%08X, want 0x3F8", a.Regs[RegL2BCFloodMsk])
+	}
+	if a.Regs[RegL2PortLearnLimit+4*0] != 0 || a.Regs[RegMACL2PortMaxLen] != 0 {
+		t.Fatalf("RTL8372 invalid port 0 initialized: learnLimit=0x%X maxLen=0x%X",
+			a.Regs[RegL2PortLearnLimit], a.Regs[RegMACL2PortMaxLen])
+	}
+	if a.Regs[RegL2PortLearnLimit+4*4] != 0x1040 {
+		t.Fatalf("RegL2PortLearnLimit[4] = 0x%08X, want 0x1040", a.Regs[RegL2PortLearnLimit+4*4])
+	}
+	if a.Regs[RegMACL2PortMaxLen+(4<<8)] != 0x0600 {
+		t.Fatalf("RegMACL2PortMaxLen[4] = 0x%08X, want 0x0600", a.Regs[RegMACL2PortMaxLen+(4<<8)])
+	}
+	if a.Regs[RegChipUUID] == 0 || a.Regs[RegChipLotNo] == 0 {
+		t.Fatalf("expected non-zero UUID/LotNo, got 0x%08X / 0x%08X", a.Regs[RegChipUUID], a.Regs[RegChipLotNo])
+	}
+
+	// Hardware RNG refreshes RAND_NUM0/1 when RLDP_RND_EN (bit 3) is written to RegRLDPCtrl.
+	r0 := a.Regs[RegRandNum0]
+	a.WriteReg(RegRLDPCtrl, 1<<3)
+	r1 := a.Regs[RegRandNum0]
+	a.WriteReg(RegRLDPCtrl, 1<<3)
+	r2 := a.Regs[RegRandNum0]
+	if r1 == r0 || r2 == r1 || r1 == 0 || r2 == 0 {
+		t.Fatalf("RNG did not advance: r0=0x%08X r1=0x%08X r2=0x%08X", r0, r1, r2)
+	}
+
+	// L2 miss on NEXT_L2UC must clear stale L2DataOut registers so empty-table walks terminate.
+	a.Regs[RegL2DataOutA], a.Regs[RegL2DataOutB], a.Regs[RegL2DataOutC] = 1, 1<<29, 1
+	out := readL2(a, 3, 0)
+	if out&(1<<12) != 0 {
+		t.Fatalf("empty table NEXT_L2UC hit: 0x%08X", out)
+	}
+	if a.Regs[RegL2DataOutA]|a.Regs[RegL2DataOutB]|a.Regs[RegL2DataOutC] != 0 {
+		t.Fatalf("empty table NEXT_L2UC left stale output: %08X %08X %08X",
+			a.Regs[RegL2DataOutA], a.Regs[RegL2DataOutB], a.Regs[RegL2DataOutC])
+	}
+}

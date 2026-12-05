@@ -18,7 +18,7 @@ type Attachment struct {
 	RXDrops atomic.Uint64
 }
 
-// Attach registers an external endpoint on chip port p and brings its link up.
+// Attach registers an external endpoint on chip port p and brings its link up (when valid and admin-enabled).
 func (s *SoC) Attach(port uint8) *Attachment {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -26,7 +26,7 @@ func (s *SoC) Attach(port uint8) *Attachment {
 	if int(port) < len(s.attachments) {
 		s.attachments[port] = att
 	}
-	s.setLinkLocked(port, true)
+	s.ASIC.SetPortAttached(port, true)
 	return att
 }
 
@@ -37,30 +37,14 @@ func (s *SoC) Detach(port uint8) {
 	if int(port) < len(s.attachments) {
 		s.attachments[port] = nil
 	}
-	s.setLinkLocked(port, false)
+	s.ASIC.SetPortAttached(port, false)
 }
 
-// setLinkLocked updates RegLinksSts (bits 9:0 LINK_STS and 25:16 MAC_LINK_STS [SDK]), RegLinksDuplex and the
-// port's speed nibble in RegLinks (ports 0-7) or RegLinks89 (ports 8-9); the CPU port stays permanently up.
-func (s *SoC) setLinkLocked(port uint8, up bool) {
-	if port == CPUPort || port >= numChipPorts {
-		return
-	}
-	bit := uint32(1) << port
-	reg, shift, speed := RegLinks, 4*uint32(port), uint32(0x5) // 2.5G
-	if port >= 8 {
-		reg, shift, speed = RegLinks89, 4*uint32(port-8), 0x6 // 10G
-	}
-	r := s.ASIC.Regs[:]
-	r[reg] &^= 0xF << shift
-	if up {
-		r[RegLinksSts] |= bit | bit<<16
-		r[RegLinksDuplex] |= bit
-		r[reg] |= speed << shift
-	} else {
-		r[RegLinksSts] &^= bit | bit<<16
-		r[RegLinksDuplex] &^= bit
-	}
+// SetPortSpeed configures the simulated link partner speed for chip port p.
+func (s *SoC) SetPortSpeed(port uint8, speed PortSpeed) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.ASIC.SetPortPeerSpeed(port, speed)
 }
 
 // SetBoard overrides the SoC's front-panel to chip-port mapping.
@@ -107,6 +91,20 @@ func (s *SoC) IngressQueueLen(port uint8) int {
 	return len(s.ingress[port])
 }
 
+// InputPending reports whether serial input or ingress frames are waiting for the next StepBatch.
+func (s *SoC) InputPending() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	for p := range s.ingress {
+		if len(s.ingress[p]) > 0 {
+			return true
+		}
+	}
+	s.uartMu.Lock()
+	defer s.uartMu.Unlock()
+	return len(s.rxBuf) > 0
+}
+
 // Reg reads an ASIC register, serialised with StepBatch.
 func (s *SoC) Reg(r uint16) uint32 {
 	s.stateMu.Lock()
@@ -143,15 +141,27 @@ func (s *SoC) IngressFrame(port uint8, frame []byte) {
 	}
 	if len(s.ingress[port]) >= MaxPortQueueDepth {
 		s.ingressDrops[port]++
+		if s.ingressActive(port) {
+			s.ASIC.CountRXDrop(port)
+		}
 		return
 	}
 	s.ingress[port] = append(s.ingress[port], bytes.Clone(frame))
+}
+
+// ingressActive reports whether Switch.Ingress accepts frames on port: a front port the chip has
+// that is not admin-disabled. Only such ports count received frames and receive drops.
+func (s *SoC) ingressActive(port uint8) bool {
+	return port < CPUPort && s.Switch.activePorts()>>port&1 != 0
 }
 
 func (s *SoC) drainIngressLocked() {
 	for p := range s.ingress {
 		for _, f := range s.ingress[p] {
 			s.pcap.Record(uint8(p), PcapInbound, f)
+			if _, ok := parseFrame(f); ok && s.ingressActive(uint8(p)) {
+				s.ASIC.CountRX(uint8(p), f)
+			}
 			s.routeEgressLocked(s.Switch.Ingress(uint8(p), f))
 		}
 		s.ingress[p] = s.ingress[p][:0]
@@ -183,6 +193,9 @@ func (s *SoC) handleNICTXFrame(eth []byte, tag CPUTag, hasTag bool) {
 			s.pcap.Record(CPUPort, PcapInbound, eth)
 		}
 	}
+	if _, ok := parseFrame(eth); ok {
+		s.ASIC.CountRX(CPUPort, eth)
+	}
 	s.routeEgressLocked(s.Switch.CPUTX(eth, tag, hasTag))
 }
 
@@ -192,6 +205,7 @@ func (s *SoC) routeEgressLocked(out []Egress) {
 			if s.pcap != nil {
 				s.pcap.Record(CPUPort, PcapOutbound, formatCPUTaggedFrame(e.Frame, 0, uint16(e.SrcPort)))
 			}
+			s.ASIC.CountTX(CPUPort, e.Frame)
 			s.NIC.InjectRXFrame(e.Frame, e.SrcPort)
 			continue
 		}
@@ -202,9 +216,11 @@ func (s *SoC) routeEgressLocked(out []Egress) {
 		select {
 		case att.RX <- e.Frame:
 			s.pcap.Record(e.Port, PcapOutbound, e.Frame)
+			s.ASIC.CountTX(e.Port, e.Frame)
 		default:
 			att.RXDrops.Add(1)
 			s.egressDrops[e.Port]++
+			s.ASIC.CountTXDrop(e.Port)
 		}
 	}
 }

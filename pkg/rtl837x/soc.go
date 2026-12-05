@@ -42,12 +42,14 @@ type SoC struct {
 	SerialOut  io.Writer
 	bankStack  []byte
 
-	attachments  [numChipPorts]*Attachment
-	ingress      [numChipPorts][][]byte
-	ingressDrops [numChipPorts]uint64
-	egressDrops  [numChipPorts]uint64
-	pcap         *PcapSink
-	cpuMAC       atomic.Uint64 // 1<<48 | MAC of the last CPU-sent ARP/IPv4 frame; 0 until then
+	attachments    [numChipPorts]*Attachment
+	ingress        [numChipPorts][][]byte
+	ingressDrops   [numChipPorts]uint64
+	egressDrops    [numChipPorts]uint64
+	pcap           *PcapSink
+	cpuMAC         atomic.Uint64 // 1<<48 | MAC of the last CPU-sent ARP/IPv4 frame; 0 until then
+	lastResetCycle uint64        // CPU.Cycles at the most recent chip soft reset (0 at power-on)
+	resetCount     atomic.Uint64
 }
 
 // NewSoC initializes a complete RTL837x switch SoC from a raw firmware image slice.
@@ -88,12 +90,8 @@ func NewSoC(rawImage []byte, info firmware.ImageInfo, serialOut io.Writer) (*SoC
 	s.NIC.OnTXFrame = s.handleNICTXFrame
 
 	s.CPU = mcs51.NewCPU(s.readCode)
-	s.ASIC.OnSoftReset = func() {
-		s.reloadCommonCode()
-		s.bankStack = s.bankStack[:0]
-		s.CPU.Reset()
-		s.resetSCON()
-	}
+	s.ASIC.OnNICReset = s.NIC.Reset
+	s.ASIC.OnSoftReset = s.softReset
 
 	// Hook SFR_BANK_RET (0xBB) as a hardware LIFO stack for nested Keil C51 banked calls
 	// (85 96 bb = MOV 0xBB, PSBANK pushes; 85 bb 96 = MOV PSBANK, 0xBB pops).
@@ -127,6 +125,42 @@ func (s *SoC) reloadCommonCode() {
 	}
 }
 
+// softReset performs a full chip/SoC soft reset while preserving Flash.Data (NVRAM edits),
+// active port attachments, simulated link speeds, and monotonic CPU.Cycles.
+// Caller must hold stateMu (invoked synchronously from CPU.Step inside StepBatch).
+func (s *SoC) softReset() {
+	s.reloadCommonCode()
+	s.bankStack = s.bankStack[:0]
+	s.Flash.Reset()
+	s.ASIC.Reset()
+	s.NIC.Reset()
+	s.Switch.Reset()
+	for p := range s.ingress {
+		s.ingress[p] = s.ingress[p][:0]
+	}
+	s.uartMu.Lock()
+	s.rxBuf = s.rxBuf[:0]
+	s.rxCooldown = 0
+	s.uartMu.Unlock()
+	clear(s.CPU.XDATA[:])
+	s.CPU.Reset()
+	s.resetSCON()
+	s.lastResetCycle = s.CPU.Cycles
+	s.resetCount.Add(1)
+}
+
+// CyclesSinceReset returns the number of CPU cycles executed since power-on or the most recent chip soft reset.
+func (s *SoC) CyclesSinceReset() uint64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.CPU.Cycles - s.lastResetCycle
+}
+
+// ResetCount returns the number of chip soft resets (RegReset ResetChipBit) executed since NewSoC.
+func (s *SoC) ResetCount() uint64 {
+	return s.resetCount.Load()
+}
+
 // resetSCON sets TI=1 so polling putchar (JNB TI, $; CLR TI; MOV SBUF, R7) never deadlocks.
 func (s *SoC) resetSCON() {
 	s.CPU.SetRawSFR(mcs51.SFR_SCON, 0x52)
@@ -149,6 +183,7 @@ func (s *SoC) readCode(pc uint16) byte {
 
 func (s *SoC) attachUARTSFRs() {
 	s.resetSCON()
+	irqDrivenTX := s.Info.SerialIRQDrivenTX
 
 	s.CPU.SetSFRHooks(mcs51.SFR_SCON, nil, func(c *mcs51.CPU, addr, val byte) {
 		old := c.RawSFR(mcs51.SFR_SCON)
@@ -159,16 +194,26 @@ func (s *SoC) attachUARTSFRs() {
 			s.rxCooldown = 2000
 			s.uartMu.Unlock()
 		}
+		if irqDrivenTX {
+			if (val & 0x02) == 0 {
+				c.SetSerialTIPending(false)
+			}
+			c.SetRawSFR(mcs51.SFR_SCON, val)
+			return
+		}
 		c.SetRawSFR(mcs51.SFR_SCON, val|0x02)
 	})
 
 	s.CPU.SetSFRHooks(mcs51.SFR_SBUF, nil, func(c *mcs51.CPU, addr, val byte) {
 		c.SetRawSFR(mcs51.SFR_SBUF, val)
-		// Immediately transmit character and re-assert TI (SCON.1 = 1)
+		// Immediately transmit character and re-assert TI (SCON.1 = 1).
 		if s.SerialOut != nil {
 			_, _ = s.SerialOut.Write([]byte{val})
 		}
 		c.SetRawSFR(mcs51.SFR_SCON, c.RawSFR(mcs51.SFR_SCON)|0x02)
+		if irqDrivenTX {
+			c.SetSerialTIPending(true)
+		}
 	})
 }
 
@@ -203,6 +248,9 @@ func (s *SoC) pumpUARTRX() {
 // secCounterShift sets the 1 Hz second counter period to 2^21 cycles.
 const secCounterShift = 21
 
+// CyclesPerSecond is the number of CPU cycles in one emulated second (one RegSecCounter period).
+const CyclesPerSecond = 1 << secCounterShift
+
 // StepBatch drains queued ingress through the forwarding engine, then executes up to n instructions,
 // incrementing the hardware 1-second counter and ticking the engine's aging and RLDP clocks on every boundary.
 func (s *SoC) StepBatch(n int) {
@@ -211,6 +259,7 @@ func (s *SoC) StepBatch(n int) {
 	s.drainIngressLocked()
 	for range n {
 		s.pumpUARTRX()
+		s.NIC.PumpIRQ(s.CPU)
 		prev := s.CPU.Cycles
 		s.CPU.Step()
 		// Count boundaries crossed; multi-cycle instructions can skip an exact multiple.
@@ -264,8 +313,8 @@ func (s *SoC) ReadConfigIP() (ip [4]byte, dhcpPending bool, ok bool) {
 	return [4]byte{}, false, false
 }
 
-// OverrideMAC returns an in-memory copy of rawImage with its hardware MAC address at
-// ConfigMACOffset replaced by mac, leaving the input slice unmodified.
+// OverrideMAC returns an in-memory copy of rawImage with its flash hardware MAC address
+// replaced by mac, leaving the input slice unmodified.
 func OverrideMAC(rawImage []byte, info firmware.ImageInfo, mac net.HardwareAddr) ([]byte, firmware.ImageInfo, error) {
 	if len(mac) == 0 {
 		return rawImage, info, nil
@@ -273,9 +322,13 @@ func OverrideMAC(rawImage []byte, info firmware.ImageInfo, mac net.HardwareAddr)
 	if info.Kind == firmware.ImageKindFullUnmanaged {
 		return nil, info, errors.New("MAC override is not supported on unmanaged firmware images")
 	}
+	if info.Kind == firmware.ImageKindFullRTLPlayground && info.MACOffset == 0 {
+		return nil, info, errors.New("MAC override is not supported on RTLPlayground images without a flash MAC offset")
+	}
 
 	var img []byte
 	var err error
+	macOffset := firmware.ConfigMACOffset
 	if info.Kind == firmware.ImageKindUpdate {
 		img, _, err = firmware.ExpandUpdateToFull(rawImage)
 		if err != nil {
@@ -283,8 +336,11 @@ func OverrideMAC(rawImage []byte, info firmware.ImageInfo, mac net.HardwareAddr)
 		}
 	} else {
 		img = bytes.Clone(rawImage)
+		if info.MACOffset > 0 {
+			macOffset = info.MACOffset
+		}
 	}
-	if err := firmware.PatchMAC(img, mac); err != nil {
+	if err := firmware.PatchMACAt(img, macOffset, mac); err != nil {
 		return nil, info, err
 	}
 	newInfo, err := firmware.Inspect(img, info.Path)

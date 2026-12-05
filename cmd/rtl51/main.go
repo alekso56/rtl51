@@ -59,14 +59,24 @@ func cmdInspect(args []string) {
 	fmt.Printf("Size:              %d bytes (0x%06X)\n", info.Size, info.Size)
 	fmt.Printf("Active Flash Size: %d bytes (0x%06X)\n", info.ActiveFlashSize, info.ActiveFlashSize)
 	fmt.Printf("Image Kind:        %s\n", info.Kind)
+	if info.ExpectedChipID != 0 {
+		fmt.Printf("Chip ID:           0x%08X\n", info.ExpectedChipID)
+	}
 	fmt.Printf("OTP Security Algo: %s\n", info.OTPAlgo)
 	fmt.Printf("Serial Baudrate:   %d 8N1\n", info.SerialBaud)
 	if info.SerialPassword != "" {
 		fmt.Printf("Serial Password:   %s\n", info.SerialPassword)
 	}
+	if info.BoardName != "" {
+		fmt.Printf("Board:             %s\n", info.BoardName)
+	}
 	if len(info.MAC) == 6 {
 		fmt.Printf("MAC Address:       %s\n", info.MAC)
+	}
+	if len(info.IP) > 0 {
 		fmt.Printf("IPv4 Address:      %s\n", info.IP)
+	}
+	if info.WebDumbMode != nil {
 		fmt.Printf("Web/Dumb Mode:     0x%02X 0x%02X\n", info.WebDumbMode[0], info.WebDumbMode[1])
 	}
 	if info.Header != nil {
@@ -167,10 +177,11 @@ func cmdBoot(args []string) {
 	fs.StringVar(&macStr, "mac", "", "Optional hardware MAC address override in memory (e.g. 02:00:00:00:00:02)")
 	fs.StringVar(&opts.writeFlashPath, "write-flash", "", "Optional output file path to persist in-memory flash modifications on exit")
 	fs.Uint64Var(&opts.maxCycles, "max-cycles", 0, "Optional maximum CPU cycles to execute (0 = run until interrupted)")
+	fs.BoolVar(&opts.turbo, "turbo", false, "Run at full speed instead of pacing the idle emulation loop to real time")
 	fs.StringVar(&opts.pcapPath, "pcap", "", "Optional output file path to write per-port pcapng capture")
 	fs.StringVar(&opts.portMap, "portmap", "", "Optional comma-separated front-to-chip port map (e.g. 4,5,6,7,8,3)")
 	fs.IntVar(&opts.mgmtFrontPort, "mgmt-port", 1, "1-based front-panel port for the gVisor management host")
-	fs.Func("port", "Repeatable UDP port tunnel: <front>=<bind [host]:port>[,peer=<host:port>]", func(v string) error {
+	fs.Func("port", "Repeatable UDP port tunnel: <front>=<bind [host]:port>[,peer=<host:port>][,speed=<rate>]", func(v string) error {
 		opts.portSpecs = append(opts.portSpecs, v)
 		return nil
 	})
