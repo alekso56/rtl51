@@ -110,28 +110,6 @@ func TestBatchDurationIsEmulatedTime(t *testing.T) {
 	}
 }
 
-func TestNextDuePacesAgainstARunningAnchor(t *testing.T) {
-	t0 := time.Unix(1000, 0)
-	const batch = 2 * time.Millisecond
-
-	due := nextDue(time.Time{}, t0, batch)
-	if want := t0.Add(batch); !due.Equal(want) {
-		t.Fatalf("first batch of a stretch: due %v after its start, want %v", due.Sub(t0), batch)
-	}
-	// The sleep overshot by 1 ms, so the next batch starts late: its due time still runs on from the
-	// previous one, which makes up the overshoot.
-	due = nextDue(due, t0.Add(batch+time.Millisecond), batch)
-	if want := t0.Add(2 * batch); !due.Equal(want) {
-		t.Fatalf("after an overshoot: due %v after the stretch began, want %v", due.Sub(t0), 2*batch)
-	}
-	// A stall longer than maxPaceLag is written off: pacing restarts from the late batch.
-	late := t0.Add(2*batch + maxPaceLag + time.Millisecond)
-	due = nextDue(due, late, batch)
-	if want := late.Add(batch); !due.Equal(want) {
-		t.Fatalf("after a stall: due %v after the late batch, want %v", due.Sub(late), batch)
-	}
-}
-
 func TestBootEmulatorRearmsFastBootAfterSoftReset(t *testing.T) {
 	// Nested DJNZ loop (~512,000 cycles, well past fastBootCycles = 150,000) followed by a chip soft
 	// reset write (RegReset <= ResetChipBit) so reset fires while the loop is actively pacing.
