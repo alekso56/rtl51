@@ -162,6 +162,7 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 	const inputBoost = 100 * time.Millisecond
 	paced := !opts.turbo && opts.maxCycles == 0
 	var boostUntil time.Time
+	var due time.Time // when the wall clock catches up with the emulated clock; zero outside a paced stretch
 	for ctx.Err() == nil {
 		if paced && (bridge.Busy() || soc.InputPending()) {
 			boostUntil = time.Now().Add(inputBoost)
@@ -178,12 +179,13 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 		}
 		switch {
 		case boost || soc.CyclesSinceReset() < fastBootCycles:
+			due = time.Time{}
 		case !paced:
 			// Yield briefly when idle after initial boot so CPU usage stays reasonable while maintaining fast HTTP/CLI response.
 			sleep(50 * time.Microsecond)
 		default:
-			// Sleep off the emulated time the batch covered, waking at once for new input.
-			due := start.Add(batchDuration(soc.CPU.Cycles - before))
+			// Sleep until the wall clock reaches the emulated time, waking at once for new input.
+			due = nextDue(due, start, batchDuration(soc.CPU.Cycles-before))
 			for time.Now().Before(due) && ctx.Err() == nil && !bridge.Busy() && !soc.InputPending() {
 				sleep(100 * time.Microsecond)
 			}
@@ -200,6 +202,20 @@ func bootEmulatorWithContext(ctx context.Context, soc *rtl837x.SoC, opts bootOpt
 }
 
 // batchDuration is the real time that cycles CPU cycles of emulated time take.
+// maxPaceLag is how far the emulated clock may fall behind the wall clock and still catch up. Beyond
+// it the host stalled (suspend, debugger, overload) and pacing starts over instead of sprinting.
+const maxPaceLag = 100 * time.Millisecond
+
+// nextDue returns when the wall clock reaches the end of a paced batch that began at start and covered
+// d of emulated time. It runs on from the previous batch's due time, so a sleep that overshot is made up
+// by the next one; a zero due starts a new paced stretch at start.
+func nextDue(due, start time.Time, d time.Duration) time.Time {
+	if due.IsZero() || start.Sub(due) > maxPaceLag {
+		due = start
+	}
+	return due.Add(d)
+}
+
 func batchDuration(cycles uint64) time.Duration {
 	return time.Duration(cycles) * time.Second / rtl837x.CyclesPerSecond
 }
