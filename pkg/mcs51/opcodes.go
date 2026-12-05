@@ -25,10 +25,12 @@ var dwCycles = [256]uint8{
 
 // Step executes a single 8051 instruction at c.PC, updates flags/registers, and advances timers/interrupts.
 func (c *CPU) Step() uint32 {
+	before := c.Cycles
+	c.irqInhibit = false
 	if c.SFR[SFR_PCON-0x80]&pconIdle != 0 { // only timers and interrupts run
 		c.Cycles++
 		c.StepTimersAndInterrupts(1)
-		return 1
+		return uint32(c.Cycles - before)
 	}
 	op := c.fetch8()
 	cyc := uint32(dwCycles[op])
@@ -435,7 +437,7 @@ func (c *CPU) Step() uint32 {
 
 	c.Cycles += uint64(cyc)
 	c.StepTimersAndInterrupts(cyc)
-	return cyc
+	return uint32(c.Cycles - before) // includes the vectoring LCALL when an interrupt was taken
 }
 
 func (c *CPU) jumpRel(rel int8) {

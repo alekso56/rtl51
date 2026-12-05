@@ -76,9 +76,7 @@ const (
 	ckconReset   byte = 0x01   // stretch 1, every timer on clk/12
 	pconIdle     byte = 1 << 0 // PCON IDLE: halt until an interrupt is serviced
 	dpsSel       byte = 1 << 0 // DPS SEL: the only bit that exists
-	tconIT0      byte = 1 << 0 // TCON ITx: INTx is edge-triggered
-	tconIT1      byte = 1 << 2
-	t2conBaudGen byte = 0x30 // T2CON RCLK | TCLK: Timer 2 is a baud-rate generator
+	t2conBaudGen byte = 0x30   // T2CON RCLK | TCLK: Timer 2 is a baud-rate generator
 
 	movxBaseCycles = 2 // MOVX takes these plus the CKCON stretch
 	vectorCycles   = 4 // the LCALL the core inserts to reach an interrupt vector
@@ -364,7 +362,6 @@ func (c *CPU) fetch16() uint16 {
 func (c *CPU) StepTimersAndInterrupts(cycles uint32) {
 	c.advanceTimers(cycles)
 	if c.irqInhibit {
-		c.irqInhibit = false
 		return
 	}
 	c.checkInterrupts()
@@ -531,9 +528,8 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
 	// Check interrupt sources in natural priority order:
 	// 0: EX0 (IE.0, TCON.1 IE0)
 	if (mask&(1<<0)) != 0 && (tcon&(1<<1)) != 0 {
-		if (tcon & tconIT0) != 0 { // a level-triggered flag follows its pin instead
-			c.SFR[SFR_TCON-0x80] &^= (1 << 1)
-		}
+		// Cleared for level-triggered INT0 too: its flag follows the pin, and no pin is modelled to hold it.
+		c.SFR[SFR_TCON-0x80] &^= (1 << 1)
 		c.dispatchISR(VecExt0, highPrio)
 		return true
 	}
@@ -545,9 +541,7 @@ func (c *CPU) tryDispatchPriorityLevel(ie, prioMask byte, highPrio bool) bool {
 	}
 	// 2: EX1 (IE.2, TCON.3 IE1)
 	if (mask&(1<<2)) != 0 && (tcon&(1<<3)) != 0 {
-		if (tcon & tconIT1) != 0 {
-			c.SFR[SFR_TCON-0x80] &^= (1 << 3)
-		}
+		c.SFR[SFR_TCON-0x80] &^= (1 << 3)
 		c.dispatchISR(VecExt1, highPrio)
 		return true
 	}

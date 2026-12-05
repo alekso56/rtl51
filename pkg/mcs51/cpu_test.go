@@ -535,6 +535,15 @@ func TestInterruptLatency(t *testing.T) {
 		t.Fatalf("IRAM[0x40] = %d, PC = 0x%04X, Cycles = %d; want 1, the Timer 0 vector, 8", cpu.IRAM[0x40], cpu.PC, cpu.Cycles)
 	}
 
+	// An IE write from outside Step (a debugger, a test) holds nothing off.
+	cpu = newIRQTestCPU(0x05, 0x40)
+	cpu.SetRawSFR(SFR_TCON, 0x20)
+	cpu.WriteDirect(SFR_IE, 0x82)
+	cpu.Step()
+	if cpu.PC != VecTimer0 {
+		t.Fatalf("PC = 0x%04X after an IE write between steps, want the Timer 0 vector", cpu.PC)
+	}
+
 	// RI stays set, so the serial interrupt is pending again as soon as its ISR returns.
 	cpu = newIRQTestCPU(0x05, 0x40, 0x05, 0x40)
 	cpu.SetRawSFR(SFR_IE, 0x90)
@@ -552,14 +561,17 @@ func TestInterruptLatency(t *testing.T) {
 }
 
 func TestExternalInterrupts(t *testing.T) {
-	// IE0/IE1 are cleared on vectoring only when edge-triggered (IT0/IT1).
-	for tcon, wantFlag := range map[byte]bool{0x03: false, 0x02: true, 0x0C: false, 0x08: true} {
+	// IE0/IE1 are cleared on vectoring, edge- or level-triggered (IT0/IT1): a flag left set with no pin
+	// to release it would re-enter its ISR forever.
+	for _, tcon := range []byte{0x03, 0x02, 0x0C, 0x08} {
 		cpu := newIRQTestCPU(0x00)
 		cpu.SetRawSFR(SFR_IE, 0x85)
 		cpu.SetRawSFR(SFR_TCON, tcon)
-		cpu.Step()
-		if got := cpu.RawSFR(SFR_TCON)&0x0A != 0; got != wantFlag || (cpu.PC != VecExt0 && cpu.PC != VecExt1) {
-			t.Errorf("TCON=0x%02X: PC = 0x%04X, flag left set = %v, want %v", tcon, cpu.PC, got, wantFlag)
+		if got := cpu.Step(); got != 1+vectorCycles {
+			t.Errorf("TCON=0x%02X: Step returned %d cycles, want NOP + vectoring = %d", tcon, got, 1+vectorCycles)
+		}
+		if cpu.RawSFR(SFR_TCON)&0x0A != 0 || (cpu.PC != VecExt0 && cpu.PC != VecExt1) {
+			t.Errorf("TCON=0x%02X: PC = 0x%04X, TCON = 0x%02X; want a vector with the flag cleared", tcon, cpu.PC, cpu.RawSFR(SFR_TCON))
 		}
 	}
 
