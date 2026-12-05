@@ -1,6 +1,7 @@
 package mcs51
 
 import (
+	"encoding/binary"
 	"math/bits"
 )
 
@@ -285,11 +286,10 @@ func (c *CPU) dpl() byte {
 }
 
 func (c *CPU) DPTR() uint16 {
-	return (uint16(c.SFR[c.dpl()+1]) << 8) | uint16(c.SFR[c.dpl()])
+	return binary.LittleEndian.Uint16(c.SFR[c.dpl():])
 }
 func (c *CPU) SetDPTR(v uint16) {
-	c.SFR[c.dpl()+1] = byte(v >> 8)
-	c.SFR[c.dpl()] = byte(v)
+	binary.LittleEndian.PutUint16(c.SFR[c.dpl():], v)
 }
 
 func (c *CPU) regBankBase() byte {
