@@ -52,7 +52,7 @@ const (
 )
 
 // FlashController emulates the RTL837x SPI NOR flash controller + 64-bit Unique ID + 1KB OTP Security Sector.
-// All writes mutate only the in-memory copy-on-write buffer; the running Common Code copy changes on reset.
+// All writes mutate only the in-memory copy-on-write buffer.
 type FlashController struct {
 	Data      []byte
 	UID       [8]byte
