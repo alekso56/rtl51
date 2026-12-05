@@ -2,6 +2,7 @@ package rtl837x
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"strings"
 	"testing"
@@ -72,23 +73,27 @@ func TestFlashBlockAndChipErase(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
+		tconf    byte
 		cmd      byte
 		addr     uint32
 		from, to int
 	}{
-		{"32 KB block", SPICmdBlockErase32, 0x2A123, 0x28000, 0x30000},
-		{"64 KB block", SPICmdBlockErase64, 0x2A123, 0x20000, 0x30000},
-		{"last 64 KB block", SPICmdBlockErase64, 0x7FFFF, 0x70000, 0x80000}, // ends at the flash size
-		{"chip (0x60)", SPICmdChipErase, 0, 0, len(fc.Data)},
-		{"chip (0xC7)", SPICmdChipErase2, 0, 0, len(fc.Data)},
+		{"32 KB block", 0x08, SPICmdBlockErase32, 0x2A123, 0x28000, 0x30000},
+		{"64 KB block", 0x08, SPICmdBlockErase64, 0x2A123, 0x20000, 0x30000},
+		{"last 64 KB block", 0x08, SPICmdBlockErase64, 0x7FFFF, 0x70000, 0x80000}, // ends at the flash size
+		{"64 KB block past the flash", 0x08, SPICmdBlockErase64, 0x90000, len(fc.Data), len(fc.Data)},
+		{"chip (0x60)", 0x08, SPICmdChipErase, 0, 0, len(fc.Data)},
+		{"chip (0xC7)", 0x08, SPICmdChipErase2, 0, 0, len(fc.Data)},
+		{"chip (0x60) without an address phase", 0x18, SPICmdChipErase, 0, 0, len(fc.Data)},
+		{"chip (0xC7) without an address phase", 0x18, SPICmdChipErase2, 0, 0, len(fc.Data)},
 	} {
 		dirty()
-		flashOp(s, 0x08, tc.cmd, tc.addr, 0)
-		if fc.Data[tc.from] != 0x5A {
+		flashOp(s, tc.tconf, tc.cmd, tc.addr, 0)
+		if bytes.Count(fc.Data, []byte{0x5A}) != len(fc.Data) {
 			t.Fatalf("%s erase ran without Write Enable", tc.name)
 		}
 		flashOp(s, 0x18, SPICmdWriteEnable, 0, 0)
-		flashOp(s, 0x08, tc.cmd, tc.addr, 0)
+		flashOp(s, tc.tconf, tc.cmd, tc.addr, 0)
 		if !erased(tc.from, tc.to) {
 			t.Errorf("%s erase left data in 0x%X..0x%X", tc.name, tc.from, tc.to)
 		}
@@ -103,14 +108,25 @@ func TestFlashBlockAndChipErase(t *testing.T) {
 
 func TestFlashLogsUnhandledCommandOnce(t *testing.T) {
 	var out bytes.Buffer
+	prev := log.Writer()
 	log.SetOutput(&out)
-	t.Cleanup(func() { log.SetOutput(log.Default().Writer()) })
+	t.Cleanup(func() { log.SetOutput(prev) })
 	s := newLoopSoC(t)
-	for range 3 {
-		flashOp(s, 0x18, SPICmdWriteEnable, 0, 0)
-		flashOp(s, 0x08, 0x99, 0, 0) // not an erase opcode
-	}
-	if n := strings.Count(out.String(), "unhandled flash command: TCONF=0x08 CMD=0x99"); n != 1 {
-		t.Fatalf("unhandled command logged %d times, want once: %q", n, out.String())
+	// 0x99 is no erase, program, status or one-byte opcode the controller models.
+	for _, tconf := range []byte{0x08, 0x09, 0x18, 0x19} {
+		for _, wel := range []bool{false, true, true} {
+			if wel {
+				flashOp(s, 0x18, SPICmdWriteEnable, 0, 0)
+			}
+			flashOp(s, tconf, 0x99, 0, 0)
+			if got := s.Flash.StatusReg&0x02 != 0; got != wel {
+				t.Fatalf("TCONF=0x%02X: unhandled command changed WEL to %v", tconf, got)
+			}
+		}
+		want := fmt.Sprintf("unhandled flash command: TCONF=0x%02X CMD=0x99", tconf)
+		if n := strings.Count(out.String(), want); n != 1 {
+			t.Fatalf("%q logged %d times, want once: %q", want, n, out.String())
+		}
+		flashOp(s, 0x08, SPICmdSectorErase, 0x30000, 0) // uses up WEL for the next round
 	}
 }
