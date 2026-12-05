@@ -509,6 +509,33 @@ func TestTimerClocksFollowCKCON(t *testing.T) {
 	}
 }
 
+func TestAutoReloadTimersReloadOnEveryOverflow(t *testing.T) {
+	// Timers 0 and 1 in mode 2 on clk/4, reload 0xFD (period 3), counting from 0xFE through one MOVX.
+	for _, tc := range []struct {
+		name    string
+		stretch byte
+		want    byte
+	}{
+		{"2 ticks, one overflow", 0, 0xFD},
+		{"9 ticks, three overflows", 7, 0xFE},
+	} {
+		cpu := newFlatCPU([]byte{0xE0}) // MOVX A,@DPTR: 2 cycles plus the stretch
+		cpu.SetRawSFR(SFR_CKCON, ckconT0M|ckconT1M|tc.stretch)
+		cpu.SetRawSFR(SFR_TMOD, 0x22)
+		for _, sfr := range []byte{SFR_TH0, SFR_TH1} {
+			cpu.SetRawSFR(sfr, 0xFD)
+		}
+		for _, sfr := range []byte{SFR_TL0, SFR_TL1} {
+			cpu.SetRawSFR(sfr, 0xFE)
+		}
+		cpu.SetRawSFR(SFR_TCON, 0x50) // TR0 | TR1
+		cpu.Step()
+		if tl0, tl1, tcon := cpu.RawSFR(SFR_TL0), cpu.RawSFR(SFR_TL1), cpu.RawSFR(SFR_TCON); tl0 != tc.want || tl1 != tc.want || tcon&0xA0 != 0xA0 {
+			t.Errorf("%s: TL0 = 0x%02X, TL1 = 0x%02X, TCON = 0x%02X; want 0x%02X in both with TF0 and TF1 set", tc.name, tl0, tl1, tcon, tc.want)
+		}
+	}
+}
+
 // newIRQTestCPU runs main at 0x0080; each vector holds "INC 0x30+n; RETI" for its natural priority n.
 func newIRQTestCPU(main ...byte) *CPU {
 	rom := make([]byte, 0x100)

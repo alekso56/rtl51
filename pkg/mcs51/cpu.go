@@ -418,7 +418,8 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			tl0 := uint32(c.SFR[SFR_TL0-0x80]) + ticks
 			if tl0 >= 0x100 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 5) // TF0
-				tl0 = uint32(c.SFR[SFR_TH0-0x80]) + (tl0 & 0xFF)
+				th0 := uint32(c.SFR[SFR_TH0-0x80])
+				tl0 = th0 + (tl0-0x100)%(0x100-th0) // every overflow in the step reloads, not only the first
 			}
 			c.SFR[SFR_TL0-0x80] = byte(tl0)
 		case 3: // Split timer mode: TL0 is an 8-bit timer controlled by TR0 -> TF0
@@ -467,7 +468,8 @@ func (c *CPU) advanceTimers(cycles uint32) {
 			tl1 := uint32(c.SFR[SFR_TL1-0x80]) + ticks
 			if tl1 >= 0x100 {
 				c.SFR[SFR_TCON-0x80] |= (1 << 7) // TF1
-				tl1 = uint32(c.SFR[SFR_TH1-0x80]) + (tl1 & 0xFF)
+				th1 := uint32(c.SFR[SFR_TH1-0x80])
+				tl1 = th1 + (tl1-0x100)%(0x100-th1)
 			}
 			c.SFR[SFR_TL1-0x80] = byte(tl1)
 		}
