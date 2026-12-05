@@ -27,7 +27,8 @@ var dwCycles = [256]uint8{
 func (c *CPU) Step() uint32 {
 	before := c.Cycles
 	c.irqInhibit = false
-	if c.SFR[SFR_PCON-0x80]&pconIdle != 0 { // only timers and interrupts run
+	if (c.SFR[SFR_PCON-0x80] & 0x01) != 0 {
+		// 8051 Idle Mode: CPU core halted until an enabled interrupt clears PCON.0; timers keep running.
 		c.Cycles++
 		c.StepTimersAndInterrupts(1)
 		return uint32(c.Cycles - before)
